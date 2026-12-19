@@ -3,6 +3,7 @@ from __future__ import annotations
 import json, os, sqlite3, uuid
 from datetime import datetime, timezone
 from pathlib import Path
+from contextlib import contextmanager
 from .migrations import migrate
 
 STATUSES = {"PENDING", "PLANNED", "RUNNING", "REVIEW", "AWAITING_APPROVAL", "COMPLETED", "FAILED", "SUSPENDED"}
@@ -37,8 +38,17 @@ class Store:
         db.row_factory = sqlite3.Row
         db.execute("PRAGMA foreign_keys=ON")
         return db
+    @contextmanager
+    def connection(self):
+        """Yield a transactional connection and always close it afterwards."""
+        db = self.connect()
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
     def init(self):
-        with self.connect() as c:
+        with self.connection() as c:
             migrate(c, self.path, self.migrations_dir) if self.migrations_dir else migrate(c, self.path)
             c.execute("INSERT OR IGNORE INTO settings VALUES ('daily_budget_cents','500')")
             c.execute("INSERT OR IGNORE INTO departments VALUES ('general','Général','ACTIVE')")
@@ -52,16 +62,16 @@ class Store:
             for sid,name,version,desc in SKILLS:
                 c.execute("INSERT OR IGNORE INTO skills VALUES (?,?,?,?, 'LOW','[]')",(sid,name,version,desc))
     def event(self, actor, action, rtype, rid, result="OK", error=None):
-        with self.connect() as c: c.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?)",(new_id("evt"),actor,action,rtype,rid,result,error,utcnow()))
+        with self.connection() as c: c.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?)",(new_id("evt"),actor,action,rtype,rid,result,error,utcnow()))
     def daily_spend(self):
         day = utcnow()[:10]
-        with self.connect() as c: return c.execute("SELECT COALESCE(SUM(amount_cents),0) FROM spend WHERE substr(created_at,1,10)=?",(day,)).fetchone()[0]
+        with self.connection() as c: return c.execute("SELECT COALESCE(SUM(amount_cents),0) FROM spend WHERE substr(created_at,1,10)=?",(day,)).fetchone()[0]
     def budget(self):
-        with self.connect() as c:
+        with self.connection() as c:
             limit = int(c.execute("SELECT value FROM settings WHERE key='daily_budget_cents'").fetchone()[0])
         return {"daily_limit_cents":limit,"spent_today_cents":self.daily_spend(),"circuit_breaker":self.daily_spend() >= limit}
     def providers(self):
-        with self.connect() as c: rows = c.execute("SELECT id,name,env_key,status,last_error,updated_at FROM providers ORDER BY id").fetchall()
+        with self.connection() as c: rows = c.execute("SELECT id,name,env_key,status,last_error,updated_at FROM providers ORDER BY id").fetchall()
         return [dict(r) for r in rows]
     def create_mission(self, payload):
         required = ("title", "description")
@@ -69,12 +79,12 @@ class Store:
         budget = payload.get("budget_cents", 0)
         if not isinstance(budget,int) or isinstance(budget,bool) or budget < 0: raise ValueError("budget_cents must be a non-negative integer")
         bid = new_id("mis"); ts=utcnow()
-        with self.connect() as c:
+        with self.connection() as c:
             c.execute("INSERT INTO missions VALUES (?,?,?,?,?,?,?,?,?,NULL)",(bid,payload["title"].strip(),payload["description"].strip(),payload.get("priority","NORMAL"),payload.get("department","general"),payload.get("owner","director"),"PENDING",budget,ts))
             c.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?)",(new_id("evt"),"human","mission.created","mission",bid,"OK",None,ts))
         return self.get_mission(bid)
     def get_mission(self, mid):
-        with self.connect() as c:
+        with self.connection() as c:
             row=c.execute("SELECT * FROM missions WHERE id=?",(mid,)).fetchone()
             if not row: return None
             d=dict(row); d["events"]=[dict(r) for r in c.execute("SELECT id,actor,action,result,error,created_at FROM events WHERE resource_type='mission' AND resource_id=? ORDER BY created_at",(mid,))]
@@ -82,7 +92,7 @@ class Store:
     def transition(self, mid, status, actor="human"):
         if status not in STATUSES: raise ValueError("unknown status")
         if status == "RUNNING": raise ValueError("execution engine is not implemented; mission remains queued")
-        with self.connect() as c:
+        with self.connection() as c:
             row=c.execute("SELECT status FROM missions WHERE id=?",(mid,)).fetchone()
             if not row: return None
             old=row[0]
@@ -91,4 +101,4 @@ class Store:
             c.execute("INSERT INTO events VALUES (?,?,?,?,?,?,?,?)",(new_id("evt"),actor,"mission.status_changed","mission",mid,status,None,utcnow()))
         return self.get_mission(mid)
     def missions(self):
-        with self.connect() as c: return [dict(r) for r in c.execute("SELECT * FROM missions ORDER BY created_at DESC")]
+        with self.connection() as c: return [dict(r) for r in c.execute("SELECT * FROM missions ORDER BY created_at DESC")]

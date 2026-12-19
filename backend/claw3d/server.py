@@ -6,9 +6,12 @@ from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import urlparse
 from .core import Store, utcnow
+from .http_framing import parse_content_length, RequestFramingError
+from .security import LoginRateLimiter, purge_expired_sessions
 
 STORE = None
 SESSION_SECONDS = 8 * 60 * 60
+LOGIN_LIMITER = LoginRateLimiter(max_attempts=5, window_seconds=60, max_clients=4096)
 
 def _hash(s): return hashlib.sha256(s.encode()).hexdigest()
 def _secure(): return os.getenv("CLAW3D_COOKIE_SECURE", "0").lower() in {"1","true","yes"}
@@ -27,9 +30,10 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers(); self.wfile.write(body)
     def body(self):
         try:
-            n=int(self.headers.get("Content-Length","0"))
-            if n > 65536: raise ValueError("request body too large")
-            obj=json.loads(self.rfile.read(n) or b"{}")
+            n=getattr(self, "_body_length", parse_content_length(self.headers))
+            raw=self.rfile.read(n)
+            if len(raw) != n: raise ValueError("incomplete request body")
+            obj=json.loads(raw or b"{}")
             if not isinstance(obj,dict): raise ValueError("JSON object required")
             return obj
         except (ValueError, json.JSONDecodeError) as e: raise ValueError(str(e))
@@ -37,7 +41,8 @@ class Handler(BaseHTTPRequestHandler):
         cookie=SimpleCookie()
         try: cookie.load(self.headers.get("Cookie","")); token=cookie.get("claw3d_session").value
         except Exception: return None
-        with STORE.connect() as c:
+        with STORE.connection() as c:
+            purge_expired_sessions(c, utcnow())
             row=c.execute("SELECT token_hash FROM sessions WHERE token_hash=? AND expires_at>?",(_hash(token),utcnow())).fetchone()
         return row[0] if row else None
     def authorized(self):
@@ -49,23 +54,31 @@ class Handler(BaseHTTPRequestHandler):
             providers=STORE.providers()
             return self.send_json(200,{"status":"ready","database":"ok","configured_providers":sum(x["status"]=="CONFIGURED" for x in providers),"external_calls_enabled":False})
         if p=="/api/auth/login" and self.command=="POST":
+            client=self.client_address[0]
+            if not LOGIN_LIMITER.consume(client):
+                return self.send_json(429,{"error":"Trop de tentatives. Réessayez dans une minute."},{"Retry-After":"60"})
             expected=os.getenv("CLAW3D_ADMIN_PASSWORD","")
             if len(expected)<12: return self.send_json(503,{"error":"Authentication unavailable: configure a 12+ character CLAW3D_ADMIN_PASSWORD in the server environment."})
             password=self.body().get("password","")
             if not isinstance(password,str) or not hmac.compare_digest(_hash(password),_hash(expected)):
                 STORE.event("anonymous","auth.login","session","",result="DENIED",error="invalid credentials")
                 return self.send_json(401,{"error":"Identifiants invalides."})
+            LOGIN_LIMITER.reset(client)
             token=secrets.token_urlsafe(32); expiry=int(time.time())+SESSION_SECONDS
             from datetime import datetime, timezone
             expires=datetime.fromtimestamp(expiry,timezone.utc).isoformat(timespec="seconds")
-            with STORE.connect() as c: c.execute("INSERT INTO sessions VALUES (?,?)",(_hash(token),expires))
+            with STORE.connection() as c:
+                purge_expired_sessions(c, utcnow())
+                c.execute("INSERT INTO sessions VALUES (?,?)",(_hash(token),expires))
             STORE.event("human","auth.login","session","","OK")
             cookie=f"claw3d_session={token}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_SECONDS}" + ("; Secure" if _secure() else "")
             return self.send_json(200,{"authenticated":True},{"Set-Cookie":cookie})
         if p=="/api/auth/logout" and self.command=="POST":
+            if self.headers.get("X-Claw3D-Request") != "1":
+                return self.send_json(403,{"error":"En-tête anti-CSRF requis."})
             sh=self.session_hash()
             if sh:
-                with STORE.connect() as c: c.execute("DELETE FROM sessions WHERE token_hash=?",(sh,))
+                with STORE.connection() as c: c.execute("DELETE FROM sessions WHERE token_hash=?",(sh,))
             return self.send_json(200,{"authenticated":False},{"Set-Cookie":"claw3d_session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0" + ("; Secure" if _secure() else "")})
         if p.startswith("/api/"):
             if not self.authorized(): return self.send_json(401,{"error":"Authentification requise."})
@@ -81,14 +94,14 @@ class Handler(BaseHTTPRequestHandler):
     def api(self,p):
         if p=="/api/me" and self.command=="GET": return self.send_json(200,{"authenticated":True})
         if p=="/api/summary" and self.command=="GET":
-            with STORE.connect() as c:
+            with STORE.connection() as c:
                 return self.send_json(200,{"missions":c.execute("SELECT status,COUNT(*) n FROM missions GROUP BY status").fetchall() and [dict(r) for r in c.execute("SELECT status,COUNT(*) n FROM missions GROUP BY status") ] or [],"bots":c.execute("SELECT COUNT(*) FROM bots").fetchone()[0],"skills":c.execute("SELECT COUNT(*) FROM skills").fetchone()[0],"budget":STORE.budget()})
         if p=="/api/providers" and self.command=="GET": return self.send_json(200,{"items":STORE.providers()})
         if p=="/api/budget" and self.command=="GET": return self.send_json(200,STORE.budget())
         if p=="/api/bots" and self.command=="GET":
-            with STORE.connect() as c: return self.send_json(200,{"items":[dict(r) for r in c.execute("SELECT * FROM bots ORDER BY id")]})
+            with STORE.connection() as c: return self.send_json(200,{"items":[dict(r) for r in c.execute("SELECT * FROM bots ORDER BY id")]})
         if p=="/api/skills" and self.command=="GET":
-            with STORE.connect() as c: return self.send_json(200,{"items":[dict(r) for r in c.execute("SELECT * FROM skills ORDER BY id")]})
+            with STORE.connection() as c: return self.send_json(200,{"items":[dict(r) for r in c.execute("SELECT * FROM skills ORDER BY id")]})
         if p=="/api/missions" and self.command=="GET": return self.send_json(200,{"items":STORE.missions()})
         if p=="/api/missions" and self.command=="POST":
             try:
@@ -101,19 +114,25 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(404,{"error":"Mission introuvable."}) if item is None else self.send_json(200,item)
             except ValueError as e: return self.send_json(400,{"error":str(e)})
         if p=="/api/events" and self.command=="GET":
-            with STORE.connect() as c: return self.send_json(200,{"items":[dict(r) for r in c.execute("SELECT * FROM events ORDER BY created_at DESC LIMIT 100")]})
+            with STORE.connection() as c: return self.send_json(200,{"items":[dict(r) for r in c.execute("SELECT * FROM events ORDER BY created_at DESC LIMIT 100")]})
         if p=="/api/meetings" and self.command=="POST":
             try:
                 b=self.body(); topic=b.get("topic","")
                 if not isinstance(topic,str) or not topic.strip(): raise ValueError("topic is required")
                 mid="mtg_"+__import__("uuid").uuid4().hex[:12]; ts=utcnow()
-                with STORE.connect() as c: c.execute("INSERT INTO meetings VALUES (?,?,?,?,?)",(mid,topic.strip(),json.dumps(b.get("participants",[])),"WAITING_FOR_PROVIDER",ts))
+                with STORE.connection() as c: c.execute("INSERT INTO meetings VALUES (?,?,?,?,?)",(mid,topic.strip(),json.dumps(b.get("participants",[])),"WAITING_FOR_PROVIDER",ts))
                 STORE.event("human","meeting.created","meeting",mid,"WAITING_FOR_PROVIDER")
                 return self.send_json(201,{"id":mid,"topic":topic.strip(),"status":"WAITING_FOR_PROVIDER","participants":b.get("participants",[]),"created_at":ts})
             except ValueError as e: return self.send_json(400,{"error":str(e)})
         return self.send_json(404,{"error":"Not found"})
     def do_GET(self): self.route()
-    def do_POST(self): self.route()
+    def do_POST(self):
+        try:
+            self._body_length=parse_content_length(self.headers)
+        except RequestFramingError as exc:
+            self.close_connection=True
+            return self.send_json(exc.status_code,{"error":str(exc)})
+        self.route()
 
 def main():
     global STORE
